@@ -3788,15 +3788,19 @@ async function handleDetailActionSubmit() {
       allOpportunities = allOpportunities.map((item) =>
         item.id === updatedItem.id ? updatedItem : item
       );
+      resultsStatsSnapshot = resultsStatsSnapshot.map((item) =>
+        item.id === updatedItem.id ? updatedItem : item
+      );
       invalidateInsights();
-      await reloadOpportunitiesFromApi();
+      applyTableState();
+      detailStatus.textContent = getDetailStatusDescriptor(updatedItem).label;
+      syncDetailTargetStateUi();
       const successMessage = getTargetStateSuccessMessage(targetState, missedReason);
       setMessage(
         successMessage,
         "success"
       );
       showToast(successMessage, "success");
-      closeDetailModal();
     }
   } catch (error) {
     setMessage(error.message || "Could not save the opportunity action.", "error");
