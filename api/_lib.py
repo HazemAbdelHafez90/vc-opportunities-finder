@@ -1082,22 +1082,6 @@ def run_refresh_sync(*, triggered_by: str = "manual") -> dict[str, Any]:
         archive_missing_rows(existing_rows, matched_existing_ids, source_results, now_iso)
         backfill_missing_ungm_deadlines(now_iso)
         expire_old_rows(now_iso)
-        try:
-            notification_summary = send_notifications(
-                upserted_rows=upserted_rows,
-                existing_rows=existing_rows,
-                now_iso=now_iso,
-            )
-        except Exception as exc:
-            notification_summary = {
-                "enabled": True,
-                "recipientCount": 0,
-                "expiryAlertDays": get_notification_settings().get("expiryAlertDays", 2),
-                "newTenderSentCount": 0,
-                "expiryAlertSentCount": 0,
-                "skippedReason": f"Notification delivery failed: {compact_space(str(exc)) or 'Unknown error.'}",
-            }
-
         replace_sync_run_source_rows(sync_run["id"], source_results)
 
         # How many of this run's new rows each source contributed. The quiet-source
@@ -1126,16 +1110,46 @@ def run_refresh_sync(*, triggered_by: str = "manual") -> dict[str, Any]:
 
         # Health is judged after the run is otherwise complete, so a problem in the
         # monitoring can never fail a sync that actually worked.
+        alerts = []
         health_summary: dict[str, Any] = {"evaluated": 0, "skippedReason": None}
         try:
             from lib.source_monitor import evaluate_sources_after_run
 
             health_summary = evaluate_sources_after_run(
-                sync_run["id"], source_results, now_iso
+                sync_run["id"], source_results, now_iso, alerts
             )
         except Exception as exc:
             health_summary = {"evaluated": 0, "skippedReason": compact_space(str(exc))}
             print(f"[health] evaluation failed: {exc}")
+
+        try:
+            notification_summary = send_notifications(
+                alerts=alerts,
+                upserted_rows=upserted_rows,
+                existing_rows=existing_rows,
+                now_iso=now_iso,
+            )
+        except Exception as exc:
+            notification_summary = {
+                "enabled": True,
+                "recipientCount": 0,
+                "expiryAlertDays": None,
+                "newTenderSentCount": 0,
+                "expiryAlertSentCount": 0,
+                "expiredTenderSentCount": 0,
+                "skippedReason": f"Notification delivery failed: {compact_space(str(exc)) or 'Unknown error.'}",
+            }
+
+        if notification_summary.get("sourceAlertSentCount"):
+            from lib.source_monitor import touch_incident
+
+            health_summary["emailsSent"] = 1
+            health_summary["remindersSent"] = sum(alert["kind"] == "remind" for alert in alerts)
+            for alert in alerts:
+                try:
+                    touch_incident(alert["id"], alert["changes"])
+                except Exception as exc:
+                    health_summary.setdefault("alertErrors", []).append(str(exc)[:120])
 
         finished = update_sync_run(
             sync_run["id"],
@@ -1310,6 +1324,7 @@ def archive_missing_rows(
 
 def send_notifications(
     *,
+    alerts: list[dict[str, Any]] | None = None,
     upserted_rows: list[dict[str, Any]],
     existing_rows: list[dict[str, Any]],
     now_iso: str,
@@ -1345,88 +1360,56 @@ def send_notifications(
         summary["skippedReason"] = "No sender email is configured."
         return summary
 
-    new_rows = get_new_rows_for_notification(upserted_rows, existing_rows)
-    expiry_rows = get_expiring_rows_for_notification(settings["expiryAlertDays"])
-    expired_rows = get_expired_rows_for_notification()
+    days = settings["expiryAlertDays"]
+    new_rows = get_new_rows_for_notification(upserted_rows, existing_rows) if settings["newTenderEnabled"] else []
+    expiry_rows = get_expiring_rows_for_notification(days) if settings["expiryAlertEnabled"] else []
+    expired_rows = get_expired_rows_for_notification() if settings["expiryAlertEnabled"] else []
 
-    sender = format_sender(sender_email, sender_name)
+    sections = [
+        ("New tenders", "new", new_rows, "newTenderSentCount", {"new_notification_sent_at": now_iso}),
+        (f"About to expire in {days} day{'s' if days != 1 else ''}", "warning", expiry_rows,
+         "expiryAlertSentCount", {"expiry_notification_sent_at": now_iso, "expiry_notification_sent_days": days}),
+        ("Expired tenders", "expired", expired_rows, "expiredTenderSentCount", {"expired_notification_sent_at": now_iso}),
+    ]
+    html_parts, text_parts, counts = [], [], []
+    for title, tone, rows, key, changes in sections:
+        if rows:
+            heading = f"{title} ({len(rows)})"
+            counts.append(f"{len(rows)} {('expiring' if tone == 'warning' else tone)}")
+            html_parts.append(build_tender_section(heading, rows, tone=tone))
+            text_parts.append(build_notification_email_text(heading, rows))
 
-    if settings["newTenderEnabled"] and new_rows:
-        send_postmark_email(
-            subject=f"[Tender Radar] {len(new_rows)} new tender{'s' if len(new_rows) != 1 else ''} found",
-            html_body=build_notification_email_html(
-                "New tenders found",
-                "Fresh opportunities were added during the latest sync.",
-                new_rows,
-                tone="new",
-            ),
-            text_body=build_notification_email_text("New tenders found", new_rows),
-            recipients=settings["recipientEmails"],
-            sender=sender,
-            postmark_token=postmark_token,
-        )
-        mark_notification_sent(
-            [str(row.get("id")) for row in new_rows if row.get("id")],
-            {"new_notification_sent_at": now_iso},
-        )
-        summary["newTenderSentCount"] = len(new_rows)
+    if alerts:
+        counts.append(f"{len(alerts)} source update{'s' if len(alerts) != 1 else ''}")
+        for kind, title in [("open", "Sources needing attention"), ("remind", "Still broken"), ("resolve", "Recovered")]:
+            group = [alert for alert in alerts if alert["kind"] == kind]
+            if group:
+                html_parts.append(f"<h2>{title} ({len(group)})</h2>")
+                text_parts.append(title)
+                html_parts.extend(alert["html"] for alert in group)
+                text_parts.extend(alert["text"] for alert in group)
 
-    if settings["expiryAlertEnabled"] and expiry_rows:
-        send_postmark_email(
-            subject=(
-                f"[Tender Radar] {len(expiry_rows)} tender{'s' if len(expiry_rows) != 1 else ''} "
-                f"expire in {settings['expiryAlertDays']} day{'s' if settings['expiryAlertDays'] != 1 else ''}"
-            ),
-            html_body=build_notification_email_html(
-                f"About to expire in {settings['expiryAlertDays']} day{'s' if settings['expiryAlertDays'] != 1 else ''}",
-                "These tenders are still open, but the deadline is close.",
-                expiry_rows,
-                tone="warning",
-            ),
-            text_body=build_notification_email_text(
-                f"Tenders expiring in {settings['expiryAlertDays']} day{'s' if settings['expiryAlertDays'] != 1 else ''}",
-                expiry_rows,
-            ),
-            recipients=settings["recipientEmails"],
-            sender=sender,
-            postmark_token=postmark_token,
-        )
-        mark_notification_sent(
-            [str(row.get("id")) for row in expiry_rows if row.get("id")],
-            {
-                "expiry_notification_sent_at": now_iso,
-                "expiry_notification_sent_days": settings["expiryAlertDays"],
-            },
-        )
-        summary["expiryAlertSentCount"] = len(expiry_rows)
+    if not counts:
+        summary["skippedReason"] = "No tender or source updates matched the notification rules."
+        return summary
 
-    if settings["expiryAlertEnabled"] and expired_rows:
-        send_postmark_email(
-            subject=f"[Tender Radar] {len(expired_rows)} tender{'s' if len(expired_rows) != 1 else ''} expired",
-            html_body=build_notification_email_html(
-                "Expired tenders",
-                "These tenders have just moved out of the live queue.",
-                expired_rows,
-                tone="expired",
-            ),
-            text_body=build_notification_email_text("Expired tenders", expired_rows),
-            recipients=settings["recipientEmails"],
-            sender=sender,
-            postmark_token=postmark_token,
-        )
-        mark_notification_sent(
-            [str(row.get("id")) for row in expired_rows if row.get("id")],
-            {"expired_notification_sent_at": now_iso},
-        )
-        summary["expiredTenderSentCount"] = len(expired_rows)
-
-    if (
-        summary["newTenderSentCount"] == 0
-        and summary["expiryAlertSentCount"] == 0
-        and summary["expiredTenderSentCount"] == 0
-    ):
-        summary["skippedReason"] = "No new, expiring, or expired tenders matched the current notification rules."
-
+    intro = " · ".join(counts)
+    send_postmark_email(
+        subject=f"[Tender Radar] {intro}",
+        html_body=wrap_notification_html("Run summary", intro, "".join(html_parts)),
+        text_body="\n\n".join(text_parts),
+        recipients=settings["recipientEmails"],
+        sender=format_sender(sender_email, sender_name),
+        postmark_token=postmark_token,
+    )
+    summary["sourceAlertSentCount"] = len(alerts or [])
+    for _, _, rows, key, changes in sections:
+        if rows:
+            summary[key] = len(rows)
+            try:
+                mark_notification_sent([str(row["id"]) for row in rows if row.get("id")], changes)
+            except Exception as exc:
+                summary.setdefault("trackingErrors", []).append(str(exc)[:120])
     return summary
 
 
@@ -1553,6 +1536,10 @@ def build_notification_email_html(
     *,
     tone: str,
 ) -> str:
+    return wrap_notification_html(title, intro, build_tender_section("", rows, tone=tone))
+
+
+def build_tender_section(title: str, rows: list[dict[str, Any]], *, tone: str) -> str:
     palette = {
         "new": {"accent": "#2c6b58", "pill": "#d9f5eb", "pill_text": "#1e4f40"},
         "warning": {"accent": "#c54f20", "pill": "#ffe3d6", "pill_text": "#9b3d16"},
@@ -1560,6 +1547,14 @@ def build_notification_email_html(
     }.get(tone, {"accent": "#c92b2f", "pill": "#f8ddd7", "pill_text": "#7b281d"})
 
     cards = "".join(build_notification_card_html(row, palette["pill"], palette["pill_text"]) for row in rows)
+    heading = f"<h2 style='color:{palette['accent']}'>{escape_html(title)}</h2>" if title else ""
+    return (
+        f"{heading}"
+        f"<table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:separate;border-spacing:0 14px;\">{cards}</table>"
+    )
+
+
+def wrap_notification_html(title: str, intro: str, content: str) -> str:
     return (
         "<!doctype html>"
         "<html>"
@@ -1572,13 +1567,13 @@ def build_notification_email_html(
         "<body bgcolor=\"#f3efe9\" style=\"margin:0;background-color:#f3efe9;color:#17191d;font-family:Arial,sans-serif;color-scheme:light;supported-color-schemes:light;\">"
         "<div style=\"max-width:880px;margin:0 auto;padding:28px 18px;background-color:#f3efe9;color:#17191d;\">"
         f"<div style=\"background-color:#fffaf6;background:#fffaf6;border:1px solid rgba(23,25,29,0.08);border-radius:28px;overflow:hidden;box-shadow:0 24px 48px rgba(15,18,24,0.08);\">"
-        f"<div style=\"padding:28px 28px 18px;background:linear-gradient(135deg,{palette['accent']} 0%,#17191d 100%);color:#fffaf6;\">"
+        f"<div style=\"padding:28px 28px 18px;background:linear-gradient(135deg,#2c6b58 0%,#17191d 100%);color:#fffaf6;\">"
         "<div style=\"font-size:12px;letter-spacing:0.18em;text-transform:uppercase;font-weight:700;opacity:0.78;\">Fairpicture Tender Radar</div>"
         f"<h1 style=\"margin:14px 0 10px;font-size:36px;line-height:1.05;\">{escape_html(title)}</h1>"
         f"<p style=\"margin:0;font-size:18px;line-height:1.6;max-width:44rem;opacity:0.92;\">{escape_html(intro)}</p>"
         "</div>"
         "<div style=\"padding:22px 22px 28px;background-color:#fffaf6;color:#17191d;\">"
-        f"<table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:separate;border-spacing:0 14px;\">{cards}</table>"
+        f"{content}"
         "</div></div></div></body></html>"
     )
 

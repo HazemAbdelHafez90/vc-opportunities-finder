@@ -1,9 +1,9 @@
 """Persisting source runs, opening and closing incidents, and the alert emails.
 
 The decisions all live in `source_health`, which is pure. This module is the part
-that touches Supabase, Postmark and the heartbeat endpoint, so it is deliberately
+that touches Supabase and the heartbeat endpoint, so it is deliberately
 thin: fetch the history, ask `source_health` what it means, write the answer down,
-and mail only when the answer changed.
+and queue alerts for the run digest.
 """
 
 from __future__ import annotations
@@ -19,9 +19,6 @@ from api._lib import (
     SSL_CONTEXT,
     ACTIVE_SOURCES,
     compact_space,
-    format_sender,
-    get_notification_settings,
-    send_postmark_email,
     supabase_request,
 )
 
@@ -263,21 +260,18 @@ RULE_TITLES = {
 }
 
 
-def build_incident_email(kind: str, source: str, evaluation: dict[str, Any],
-                         trend: list[int], last_good_run_at: str | None) -> tuple[str, str, str]:
+def build_incident_section(kind: str, source: str, evaluation: dict[str, Any],
+                         trend: list[int], last_good_run_at: str | None) -> tuple[str, str]:
     rule = evaluation.get("rule") or ""
     rule_title = RULE_TITLES.get(rule, rule or "a health check failed")
     trend_text = " → ".join(str(value) for value in trend) if trend else "no runs on record"
     last_good = (last_good_run_at or "")[:16].replace("T", " ") or "no successful run on record"
 
     if kind == "resolve":
-        subject = f"Tender Radar: {source} is working again"
         lead = f"{source} returned rows normally on the latest run. The incident is closed."
     elif kind == "remind":
-        subject = f"Tender Radar: {source} is still broken"
         lead = f"{source} has been in incident for three days. {evaluation.get('summary') or ''}"
     else:
-        subject = f"Tender Radar: {source} needs attention"
         lead = f"{source}: {rule_title}. {evaluation.get('summary') or ''}"
 
     detail = evaluation.get("detail") or ""
@@ -293,7 +287,7 @@ def build_incident_email(kind: str, source: str, evaluation: dict[str, Any],
         f"Open the desk: {DESK_URL}",
     ])
 
-    html_body = f"""<html><body style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#17191d;">
+    html_body = f"""<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#17191d;">
 <p style="font-size:16px;margin:0 0 16px;">{escape(lead)}</p>
 <table cellpadding="6" style="border-collapse:collapse;font-size:14px;">
 <tr><td style="color:#6b7280;">Source</td><td><strong>{escape(source)}</strong></td></tr>
@@ -303,8 +297,8 @@ def build_incident_email(kind: str, source: str, evaluation: dict[str, Any],
 </table>
 <p style="font-size:14px;color:#374151;">{escape(detail)}</p>
 <p><a href="{escape(DESK_URL)}" style="font-size:14px;">Open the desk</a></p>
-</body></html>"""
-    return subject, html_body, text_body
+</div>"""
+    return html_body, text_body
 
 
 def escape(value: Any) -> str:
@@ -313,41 +307,13 @@ def escape(value: Any) -> str:
                 .replace('"', "&quot;"))
 
 
-def send_incident_email(kind: str, source: str, evaluation: dict[str, Any],
-                        trend: list[int], last_good_run_at: str | None) -> bool:
-    settings = get_notification_settings()
-    recipients = settings.get("recipientEmails") or []
-    token = os.getenv("POSTMARK_SERVER_TOKEN")
-    sender_email = compact_space(settings.get("senderEmail") or os.getenv("POSTMARK_FROM_EMAIL"))
-    sender_name = compact_space(settings.get("senderName") or os.getenv("POSTMARK_FROM_NAME"))
-
-    if not settings.get("enabled") or not recipients or not token or not sender_email:
-        return False
-
-    subject, html_body, text_body = build_incident_email(
-        kind, source, evaluation, trend, last_good_run_at
-    )
-    send_postmark_email(
-        subject=subject,
-        html_body=html_body,
-        text_body=text_body,
-        recipients=recipients,
-        sender=format_sender(sender_email, sender_name),
-        postmark_token=token,
-    )
-    return True
-
-
-# --------------------------------------------------------------------------- #
-# The run itself
-# --------------------------------------------------------------------------- #
-
 def evaluate_sources_after_run(
     sync_run_id: str | None,
     source_results: list[dict[str, Any]],
     now_iso: str,
+    alerts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Judge every source that ran, record it, and mail only on a change of state.
+    """Judge every source that ran, record it, and queue due alerts.
 
     The run records are written before any alerting is attempted. They are the
     foundation every rule reads from, and losing a whole sync's worth of them
@@ -415,38 +381,29 @@ def evaluate_sources_after_run(
 
         try:
             if decision["action"] == "open":
-                # Send first: the incident row records whether anyone was told.
-                sent = send_incident_email("open", source, evaluation, trend, last_good)
-                open_incident(source, evaluation, now_iso, last_good, sent)
+                incident = open_incident(source, evaluation, now_iso, last_good, False)
                 summary["incidentsOpened"] += 1
-                summary["emailsSent"] += int(sent)
             elif decision["action"] == "update" and incident:
                 touch_incident(incident["id"], {
                     "rule": evaluation.get("rule"),
                     "summary": evaluation.get("summary") or "",
                     "detail": evaluation.get("detail"),
                 })
-            elif decision["action"] == "remind" and incident:
-                sent = send_incident_email("remind", source, evaluation, trend, last_good)
-                if sent:
-                    touch_incident(incident["id"], {
-                        "last_notified_at": now_iso,
-                        "reminder_count": (incident.get("reminderCount") or 0) + 1,
-                    })
-                    summary["remindersSent"] += 1
-                    summary["emailsSent"] += 1
+                continue
             elif decision["action"] == "resolve" and incident:
-                sent = send_incident_email("resolve", source, evaluation, trend, last_good)
-                touch_incident(incident["id"], {
-                    "resolved_at": now_iso,
-                    "last_notified_at": now_iso if sent else incident.get("lastNotifiedAt"),
-                })
+                touch_incident(incident["id"], {"resolved_at": now_iso})
                 summary["incidentsResolved"] += 1
-                summary["emailsSent"] += int(sent)
+
+            if incident:
+                kind = decision["action"]
+                html, text = build_incident_section(kind, source, evaluation, trend, last_good)
+                changes = {"last_notified_at": now_iso}
+                if kind == "remind":
+                    changes["reminder_count"] = (incident.get("reminderCount") or 0) + 1
+                alerts.append({"kind": kind, "html": html, "text": text,
+                               "id": incident["id"], "changes": changes})
         except Exception as exc:
-            # A duplicate open incident (two runs overlapping) answers 409 here, and
-            # Postmark can fail outright. Neither is a reason to stop judging the
-            # remaining sources.
+            # Overlapping runs may race to open the same incident.
             if is_missing_source_health_table(exc):
                 print("[health] source_incidents table is missing; run supabase/schema.sql.")
                 break

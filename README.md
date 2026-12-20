@@ -217,7 +217,8 @@ If you only run a static file server, the frontend will load but the API routes 
 - admin fallback auth also exists for bootstrap/recovery; if used, configure `ADMIN_SESSION_SECRET` and either seed `public.admin_users` or set `ADMIN_EMAIL` plus `ADMIN_PASSWORD_HASH`
 - The refresh endpoint includes a simple running-sync guard to reduce duplicate source fetches
 - Notification recipient emails, sender override, and expiry lead time are configurable in the app UI and stored in Supabase
-- New-tender emails send once per tender; about-to-expire alerts send once per tender for the currently configured lead time; expired-tender alerts send once when an item moves to expired
+- Each sync sends at most one digest with nonempty sections for new, expiring and expired tenders and source updates. Empty runs send nothing.
+- New tenders appear once per tender; about-to-expire alerts send once per tender for the currently configured lead time; expired-tender alerts send once when an item moves to expired
 - The sender email must be valid for your Postmark server or sender signature
 
 ## Source Health Monitoring
@@ -365,8 +366,7 @@ about 45 seconds, nearly all of it Find a Tender's unavoidable sweep.
 
 ### Alerts
 
-One email when an incident opens, a reminder every 3 days while it stays open, one
-when it clears. Never one per failed run. Each carries the source, the rule, the
+The digest includes an entry when an incident opens, a reminder every 3 days while it stays open, and a recovery when it clears. Each entry carries the source, the rule, the
 last good run, the rows trend over the last 7 runs, and a link to the desk.
 
 ### Dead man's switch

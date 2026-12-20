@@ -269,7 +269,8 @@ class CafParsingTests(unittest.TestCase):
                 return index_html
             if "558-gone" in url:
                 raise RuntimeError("404 Not Found")
-            return CAF_TENDER_PAGE
+            # Keep the surviving tender open regardless of when the test runs.
+            return CAF_TENDER_PAGE.replace("19 December 2026", "19 December 2099")
 
         original = _lib.request_text
         _lib.request_text = fake_request_text
